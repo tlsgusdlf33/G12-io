@@ -1,0 +1,344 @@
+# 임금체크 - 알바 급여 점검 (com.hs33.wagecheck) 빌드 전용 파일
+# 주간 점검 날짜: 2026-12-29
+# 소스와 업로드 키는 비공개 저장소 G12에 있으며, 이 공개 저장소에는 이 빌드 파일 하나만 둔다.
+# 공개 저장소 Secret은 G12_TOKEN 1개만 둔다. 업로드 키스토어·비밀번호·별칭은
+# 비공개 저장소 signing/ 파일에서 빌드 중에만 복원하고 로그에 출력하지 않는다.
+# 최종 앱 서명키는 Google Play가 관리하며, 업로드 키는 그와 별개다.
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/build.yml
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: wage-check-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PRIVATE_REPO: tlsgusdlf33/G12
+      VERSION_NAME: "1.0.0"
+      VERSION_CODE: "1"
+      RELEASE_TAG: v1.0.0
+    steps:
+      - name: Delete previous public run and artifact traces
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" --paginate \
+            --jq '.artifacts[].id' |
+          while read -r artifact_id; do
+            [ -n "$artifact_id" ] || continue
+            gh api --method DELETE \
+              "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" >/dev/null
+          done
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100" --paginate \
+            --jq '.workflow_runs[].id' |
+          while read -r run_id; do
+            [ -n "$run_id" ] || continue
+            if [ "$run_id" != "$GITHUB_RUN_ID" ]; then
+              gh api --method DELETE \
+                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" >/dev/null
+            fi
+          done
+
+      - name: Check the only public secret is present
+        env:
+          G12_TOKEN: ${{ secrets.G12_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${G12_TOKEN:-}" ]; then
+            echo "Missing required secret: G12_TOKEN"
+            exit 1
+          fi
+
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: tlsgusdlf33/G12
+          ref: main
+          token: ${{ secrets.G12_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify private signing files are present
+        run: |
+          set -euo pipefail
+          test ! -e keystore.properties
+          test ! -e local.properties
+          test -s signing/upload-keystore.jks.b64
+          test -s signing/keystore-password.txt
+          test -s signing/key-alias.txt
+          grep -q 'USING_TEST_IDS = false' \
+            app/src/main/java/com/hs33/wagecheck/AdConfig.java
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android platform 36 with runner SDK
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Restore signing configuration from private files
+        run: |
+          set -euo pipefail
+          umask 077
+          bash ci-restore-assets.sh
+          test -s signing/upload-keystore.jks
+          KEYSTORE_PASSWORD="$(tr -d '\r\n' < signing/keystore-password.txt)"
+          KEY_ALIAS="$(tr -d '\r\n' < signing/key-alias.txt)"
+          test -n "$KEYSTORE_PASSWORD"
+          test -n "$KEY_ALIAS"
+          echo "::add-mask::$KEYSTORE_PASSWORD"
+          echo "::add-mask::$KEY_ALIAS"
+          chmod 600 signing/upload-keystore.jks \
+            signing/keystore-password.txt signing/key-alias.txt
+          {
+            printf 'storeFile=signing/upload-keystore.jks\n'
+            printf 'storePassword=%s\n' "$KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$KEYSTORE_PASSWORD"
+          } > keystore.properties
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+
+      - name: Build signed APK and AAB
+        run: gradle --no-daemon clean :app:assembleRelease :app:bundleRelease --console=plain
+
+      - name: Package and verify release files
+        run: |
+          set -euo pipefail
+          mkdir -p release-ci
+          cp app/build/outputs/apk/release/app-release.apk \
+            "release-ci/wage-check-${VERSION_NAME}.apk"
+          cp app/build/outputs/bundle/release/app-release.aab \
+            "release-ci/wage-check-${VERSION_NAME}.aab"
+
+          APK="release-ci/wage-check-${VERSION_NAME}.apk"
+          AAB="release-ci/wage-check-${VERSION_NAME}.aab"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" \
+            > /tmp/apksigner.log
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' \
+            /tmp/apksigner.log
+          "$BUILD_TOOLS/zipalign" -c 4 "$APK"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" > /tmp/badging.txt
+          grep -Fq "package: name='com.hs33.wagecheck' versionCode='${VERSION_CODE}' versionName='${VERSION_NAME}'" \
+            /tmp/badging.txt
+          grep -Fq "targetSdkVersion:'36'" /tmp/badging.txt
+          grep -Fq "application-label:'임금체크 - 알바 급여 점검'" /tmp/badging.txt
+          "$BUILD_TOOLS/aapt2" dump xmltree "$APK" \
+            --file AndroidManifest.xml > /tmp/manifest.txt
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          source_manifest = Path("app/src/main/AndroidManifest.xml").read_text(
+              encoding="utf-8"
+          )
+          app_ids = re.findall(
+              r'android:name="com\.google\.android\.gms\.ads\.APPLICATION_ID"\s+'
+              r'android:value="([^"]+)"',
+              source_manifest,
+          )
+          assert len(app_ids) == 1, "expected one AdMob app ID in source manifest"
+          apk_manifest = Path("/tmp/manifest.txt").read_text(
+              encoding="utf-8", errors="ignore"
+          )
+          assert "com.google.android.gms.ads.APPLICATION_ID" in apk_manifest
+          assert app_ids[0] in apk_manifest, "AdMob app ID missing from APK manifest"
+          print("APK manifest AdMob app ID verified")
+          PY
+
+          KEYSTORE_PASSWORD="$(tr -d '\r\n' < signing/keystore-password.txt)"
+          echo "::add-mask::$KEYSTORE_PASSWORD"
+          jarsigner -verify \
+            -keystore signing/upload-keystore.jks \
+            -storepass "$KEYSTORE_PASSWORD" "$AAB" > /tmp/jarsigner.log 2>&1
+          grep -q '^jar verified\.' /tmp/jarsigner.log
+
+          python3 - <<'PY'
+          import os
+          import re
+          import zipfile
+          from pathlib import Path
+
+          version = os.environ["VERSION_NAME"]
+          ad_config = Path(
+              "app/src/main/java/com/hs33/wagecheck/AdConfig.java"
+          ).read_text(encoding="utf-8")
+          manifest = Path("app/src/main/AndroidManifest.xml").read_text(
+              encoding="utf-8"
+          )
+          unit_ids = re.findall(
+              r'public static final String \w+_UNIT_ID = "([^"]+)";', ad_config
+          )
+          app_ids = re.findall(
+              r'android:name="com\.google\.android\.gms\.ads\.APPLICATION_ID"\s+'
+              r'android:value="([^"]+)"',
+              manifest,
+          )
+          assert len(unit_ids) == 4, "expected four ad unit IDs"
+          assert len(app_ids) == 1, "expected one AdMob app ID"
+          expected_ids = app_ids + unit_ids
+          assert len(set(expected_ids)) == 5
+          assert "USING_TEST_IDS = false" in ad_config
+
+          for archive_name in [
+              f"release-ci/wage-check-{version}.apk",
+              f"release-ci/wage-check-{version}.aab",
+          ]:
+              found = {ad_id: False for ad_id in expected_ids}
+              with zipfile.ZipFile(archive_name) as archive:
+                  names = archive.namelist()
+                  assert not any(
+                      marker in name.lower()
+                      for name in names
+                      for marker in (
+                          "keystore",
+                          ".jks",
+                          "password",
+                          "keystore.properties",
+                      )
+                  ), "signing secret file found in archive"
+                  for name in names:
+                      data = archive.read(name)
+                      for ad_id in expected_ids:
+                          if (
+                              ad_id.encode() in data
+                              or ad_id.encode("utf-16le") in data
+                          ):
+                              found[ad_id] = True
+              assert all(found.values()), f"missing real ad ID in {archive_name}"
+              print(f"{archive_name}: real ad IDs 5/5, signing files absent")
+          PY
+
+          sha256sum "$APK" "$AAB"
+          ls -lh "$APK" "$AAB"
+
+      - name: Publish latest release to private repository
+        env:
+          GH_TOKEN: ${{ secrets.G12_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK="release-ci/wage-check-${VERSION_NAME}.apk"
+          AAB="release-ci/wage-check-${VERSION_NAME}.aab"
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          {
+            printf '임금체크 - 알바 급여 점검 v%s\n\n' "$VERSION_NAME"
+            printf -- '- 패키지: com.hs33.wagecheck\n'
+            printf -- '- versionCode: %s\n' "$VERSION_CODE"
+            printf -- '- 소스 커밋: %s\n' "$SOURCE_SHA"
+            printf -- '- 실제 AdMob 앱 ID와 배너·네이티브·전면·보상형 단위 ID 적용\n'
+            printf -- '- 배너 자동 새로고침 30초는 AdMob 콘솔 설정, 네이티브는 앱 타이머 30초 교체\n'
+            printf -- '- Google Play 등록은 대기 중\n'
+          } > /tmp/release-notes.md
+
+          if gh release view "$RELEASE_TAG" --repo "$PRIVATE_REPO" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$APK" "$AAB" \
+              --repo "$PRIVATE_REPO" --clobber
+            gh release edit "$RELEASE_TAG" \
+              --repo "$PRIVATE_REPO" \
+              --title "임금체크 v${VERSION_NAME}" \
+              --notes-file /tmp/release-notes.md \
+              --latest
+          else
+            gh release create "$RELEASE_TAG" "$APK" "$AAB" \
+              --repo "$PRIVATE_REPO" \
+              --target main \
+              --title "임금체크 v${VERSION_NAME}" \
+              --notes-file /tmp/release-notes.md \
+              --latest
+          fi
+
+          gh release list --repo "$PRIVATE_REPO" --limit 100 \
+            --json tagName --jq '.[].tagName' |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            if [ "$tag" != "$RELEASE_TAG" ]; then
+              gh release delete "$tag" \
+                --repo "$PRIVATE_REPO" --cleanup-tag --yes
+            fi
+          done
+
+          gh release list --repo "$PRIVATE_REPO" --limit 100 \
+            --json tagName,isLatest \
+            --jq '.[] | select(.isLatest == true) | .tagName' \
+            > /tmp/latest-release-tag.txt
+          test "$(cat /tmp/latest-release-tag.txt)" = "$RELEASE_TAG"
+          gh release view "$RELEASE_TAG" --repo "$PRIVATE_REPO" \
+            --json tagName,isDraft,isPrerelease,assets \
+            --jq '{tagName,isDraft,isPrerelease,assets:[.assets[]|{name,size}]}'
+
+      - name: Verify public repository contains only this build file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/git/trees/${GITHUB_SHA}?recursive=1" \
+            --jq '.tree[] | select(.type == "blob") | .path' > /tmp/public-files.txt
+          test "$(cat /tmp/public-files.txt)" = ".github/workflows/build.yml"
+
+          gh api "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/build.yml?ref=${GITHUB_SHA}" \
+            --jq '.content' | base64 -d > /tmp/public-build.yml
+          if grep -Eq 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}' \
+            /tmp/public-build.yml; then
+            echo "Secret-looking value found in public build file"
+            exit 1
+          fi
+          if grep -Eq 'actions/upload[-]artifact' /tmp/public-build.yml; then
+            echo "Public artifact upload is not allowed"
+            exit 1
+          fi
+          echo "Public repository security check passed: one build file only"
+
+      - name: Delete public artifacts and previous runs again
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -f keystore.properties local.properties \
+            signing/upload-keystore.jks \
+            signing/keystore-password.txt \
+            signing/key-alias.txt
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" --paginate \
+            --jq '.artifacts[].id' |
+          while read -r artifact_id; do
+            [ -n "$artifact_id" ] || continue
+            gh api --method DELETE \
+              "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" >/dev/null
+          done
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100" --paginate \
+            --jq '.workflow_runs[].id' |
+          while read -r run_id; do
+            [ -n "$run_id" ] || continue
+            if [ "$run_id" != "$GITHUB_RUN_ID" ]; then
+              gh api --method DELETE \
+                "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" >/dev/null
+            fi
+          done
+          echo "Current run remains until the next build deletes it."

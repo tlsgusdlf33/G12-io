@@ -107,6 +107,9 @@ jobs:
           set -euo pipefail
           umask 077
           bash ci-restore-assets.sh
+          # 복원 후 남은 .png.b64가 res 안에 있으면 리소스 병합이 실패하므로 지운다.
+          find app/src/main/res -name '*.png.b64' -delete
+          test -z "$(find app/src/main/res -name '*.b64' -print -quit)"
           test -s signing/upload-keystore.jks
           KEYSTORE_PASSWORD="$(tr -d '\r\n' < signing/keystore-password.txt)"
           KEY_ALIAS="$(tr -d '\r\n' < signing/key-alias.txt)"

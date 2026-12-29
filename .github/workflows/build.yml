@@ -126,6 +126,11 @@ jobs:
             printf 'keyPassword=%s\n' "$KEYSTORE_PASSWORD"
           } > keystore.properties
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+      - name: Verify no .b64 remains in res folders
+          run: |
+          find app/src/main/res -name '*.png.b64' -delete
+          remaining=$(find app/src/main/res -name '*.b64')
+          test -z "$remaining" || { echo "$remaining"; exit 1; }
 
       - name: Build signed APK and AAB
         run: gradle --no-daemon clean :app:assembleRelease :app:bundleRelease --console=plain
